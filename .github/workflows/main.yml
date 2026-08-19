@@ -1,0 +1,379 @@
+name: Gaming RDP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  gaming-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+
+      # =========================================================
+      # HARDWARE INFORMATION
+      # =========================================================
+
+      - name: Detect Hardware and GPU
+        shell: powershell
+        run: |
+
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host "             SYSTEM INFORMATION"
+          Write-Host "=========================================="
+
+          Write-Host ""
+          Write-Host "========== WINDOWS =========="
+
+          $os = Get-CimInstance Win32_OperatingSystem
+
+          Write-Host "Windows : $($os.Caption)"
+          Write-Host "Version : $($os.Version)"
+          Write-Host "Build   : $($os.BuildNumber)"
+
+          Write-Host ""
+          Write-Host "========== CPU =========="
+
+          Get-CimInstance Win32_Processor |
+            Select-Object Name,
+                          NumberOfCores,
+                          NumberOfLogicalProcessors |
+            Format-List
+
+          Write-Host ""
+          Write-Host "========== RAM =========="
+
+          $ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+
+          Write-Host ("RAM: {0:N2} GB" -f ($ram / 1GB))
+
+          Write-Host ""
+          Write-Host "========== STORAGE =========="
+
+          Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'" |
+            Select-Object DeviceID,
+              @{N="TotalGB";E={
+                [math]::Round($_.Size / 1GB, 2)
+              }},
+              @{N="FreeGB";E={
+                [math]::Round($_.FreeSpace / 1GB, 2)
+              }} |
+            Format-List
+
+          Write-Host ""
+          Write-Host "========== GPU =========="
+
+          $gpus = Get-CimInstance Win32_VideoController
+
+          foreach ($gpu in $gpus) {
+
+              Write-Host "GPU Name       : $($gpu.Name)"
+              Write-Host "Driver Version : $($gpu.DriverVersion)"
+              Write-Host "Driver Date    : $($gpu.DriverDate)"
+              Write-Host "Status         : $($gpu.Status)"
+
+              if ($gpu.AdapterRAM) {
+                  Write-Host ("VRAM           : {0:N2} GB" -f ($gpu.AdapterRAM / 1GB))
+              }
+              else {
+                  Write-Host "VRAM           : Unknown"
+              }
+
+              Write-Host ""
+          }
+
+          Write-Host "========== DISPLAY DEVICES =========="
+
+          Get-PnpDevice -Class Display |
+            Select-Object Status,
+                          FriendlyName,
+                          InstanceId |
+            Format-Table -AutoSize
+
+          Write-Host ""
+          Write-Host "Hardware detection completed."
+
+      # =========================================================
+      # ENABLE RDP
+      # =========================================================
+
+      - name: Enable Remote Desktop
+        shell: powershell
+        run: |
+
+          Write-Host "Enabling Remote Desktop..."
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' `
+            -Value 0 `
+            -Force
+
+          # Keep Network Level Authentication enabled
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' `
+            -Value 1 `
+            -Force
+
+          # Enable Windows Firewall RDP rules
+          Enable-NetFirewallRule `
+            -DisplayGroup "Remote Desktop"
+
+          Restart-Service `
+            -Name TermService `
+            -Force
+
+          Write-Host "Remote Desktop enabled."
+
+      # =========================================================
+      # WINDOWS PERFORMANCE OPTIMIZATION
+      # =========================================================
+
+      - name: Optimize Windows Performance
+        shell: powershell
+        run: |
+
+          Write-Host "Applying performance settings..."
+
+          # Adjust Windows visual effects for performance
+          New-ItemProperty `
+            -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' `
+            -Name VisualFXSetting `
+            -PropertyType DWORD `
+            -Value 2 `
+            -Force
+
+          # Disable transparency
+          New-ItemProperty `
+            -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' `
+            -Name EnableTransparency `
+            -PropertyType DWORD `
+            -Value 0 `
+            -Force
+
+          # Disable Game DVR
+          New-Item `
+            -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' `
+            -Force |
+            Out-Null
+
+          Set-ItemProperty `
+            -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR' `
+            -Name AppCaptureEnabled `
+            -Type DWORD `
+            -Value 0 `
+            -Force
+
+          Write-Host "Performance settings applied."
+
+      # =========================================================
+      # CREATE ADMIN RDP ACCOUNT
+      # =========================================================
+
+      - name: Create RDP Administrator
+        shell: powershell
+        run: |
+
+          Write-Host "Creating RDP administrator account..."
+
+          # Character set
+          $upper   = [char[]](65..90)
+          $lower   = [char[]](97..122)
+          $numbers = [char[]](48..57)
+          $special = [char[]](33..47)
+
+          # Generate password
+          $passwordCharacters = @()
+
+          $passwordCharacters += $upper |
+            Get-Random -Count 4
+
+          $passwordCharacters += $lower |
+            Get-Random -Count 4
+
+          $passwordCharacters += $numbers |
+            Get-Random -Count 4
+
+          $passwordCharacters += $special |
+            Get-Random -Count 4
+
+          $password = -join (
+            $passwordCharacters |
+            Sort-Object { Get-Random }
+          )
+
+          $securePassword = ConvertTo-SecureString `
+            $password `
+            -AsPlainText `
+            -Force
+
+          # Remove old account if present
+          $oldUser = Get-LocalUser `
+            -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if ($oldUser) {
+
+              Remove-LocalUser `
+                -Name "RDP"
+          }
+
+          # Create account
+          New-LocalUser `
+            -Name "RDP" `
+            -Password $securePassword `
+            -AccountNeverExpires `
+            -PasswordNeverExpires
+
+          # Administrator privileges
+          Add-LocalGroupMember `
+            -Group "Administrators" `
+            -Member "RDP"
+
+          # Remote Desktop access
+          Add-LocalGroupMember `
+            -Group "Remote Desktop Users" `
+            -Member "RDP"
+
+          # Store credentials for later steps
+          "RDP_USERNAME=.\RDP" >> $env:GITHUB_ENV
+          "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+
+          Write-Host ""
+          Write-Host "RDP account created."
+          Write-Host "Username: .\RDP"
+          Write-Host "Password: $password"
+
+      # =========================================================
+      # INSTALL TAILSCALE
+      # =========================================================
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+
+          Write-Host "Installing Tailscale..."
+
+          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+
+          $installer = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest `
+            -Uri $url `
+            -OutFile $installer
+
+          Start-Process `
+            msiexec.exe `
+            -ArgumentList "/i `"$installer`" /quiet /norestart" `
+            -Wait
+
+          Remove-Item `
+            $installer `
+            -Force
+
+          Write-Host "Tailscale installed."
+
+      # =========================================================
+      # CONNECT TAILSCALE
+      # =========================================================
+
+      - name: Connect Tailscale
+        shell: powershell
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+
+        run: |
+
+          Write-Host "Connecting to Tailscale..."
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tailscale up `
+            --authkey="$env:TAILSCALE_AUTH_KEY" `
+            --hostname="gaming-rdp-$env:GITHUB_RUN_ID"
+
+          $ip = $null
+
+          for ($i = 1; $i -le 20; $i++) {
+
+              $ip = (& $tailscale ip -4).Trim()
+
+              if ($ip) {
+                  break
+              }
+
+              Write-Host "Waiting for Tailscale IP..."
+
+              Start-Sleep -Seconds 3
+          }
+
+          if (-not $ip) {
+              throw "Tailscale IP was not assigned."
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "Tailscale IP: $ip"
+
+      # =========================================================
+      # TEST RDP
+      # =========================================================
+
+      - name: Test RDP Connection
+        shell: powershell
+        run: |
+
+          Write-Host "Testing RDP connection..."
+
+          $result = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
+
+          if (-not $result.TcpTestSucceeded) {
+
+              throw "RDP port 3389 is not reachable."
+          }
+
+          Write-Host "RDP connection test successful."
+
+      # =========================================================
+      # SHOW LOGIN INFORMATION
+      # =========================================================
+
+      - name: Show RDP Login
+        shell: powershell
+        run: |
+
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host "             GAMING RDP READY"
+          Write-Host "=========================================="
+          Write-Host ""
+          Write-Host "Address  : $env:TAILSCALE_IP"
+          Write-Host "Username : $env:RDP_USERNAME"
+          Write-Host "Password : $env:RDP_PASSWORD"
+          Write-Host ""
+          Write-Host "Administrator: YES"
+          Write-Host "RDP Access: YES"
+          Write-Host ""
+          Write-Host "=========================================="
+
+      # =========================================================
+      # KEEP RUNNER ALIVE
+      # =========================================================
+
+      - name: Keep RDP Alive
+        shell: powershell
+        run: |
+
+          Write-Host "RDP is running."
+
+          while ($true) {
+
+              Write-Host "RDP active: $(Get-Date)"
+
+              Start-Sleep `
+                -Seconds 300
+          }
